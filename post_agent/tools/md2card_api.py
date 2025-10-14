@@ -81,19 +81,29 @@ async def md2card_generate(
     Additional fields such as `cost`, `success`, `previewUrl` may also be present.
     """
 
-    # If markdown is empty and we are running under ADK, try to load the
-    # latest draft from artifacts (post.md). This allows callers to omit
-    # the markdown argument in agent flows.
-    if (not markdown or not str(markdown).strip()) and tool_context is not None:
+    # Prefer the Artifact content over any provided markdown when running in ADK.
+    # Rationale: Keeps a single source of truth for drafting and avoids LLMs
+    # accidentally bypassing the saved post.md. Only fall back to the provided
+    # markdown when the artifact is unavailable.
+    if tool_context is not None:
         try:
-            part = await tool_context.load_artifact("post.md")  # type: ignore[attr-defined]
+            part = await tool_context.load_artifact("post.md")
             if part and getattr(part, "inline_data", None) and getattr(part.inline_data, "data", None):
                 raw = part.inline_data.data
-                markdown = (
+                artifact_md = (
                     raw.decode("utf-8", errors="ignore")
                     if isinstance(raw, (bytes, bytearray))
                     else str(raw)
                 )
+                if artifact_md and artifact_md.strip():
+                    if markdown and str(markdown).strip():
+                        try:
+                            logger.info(
+                                "md2card_generate: using 'post.md' artifact and ignoring provided markdown"
+                            )
+                        except Exception:
+                            pass
+                    markdown = artifact_md
         except Exception:
             # Best-effort; fall back to normal error handling below
             pass
@@ -215,7 +225,7 @@ async def md2card_generate(
                             mime_type=mime or "image/png",
                         )
                     )
-                artifact_version = await tool_context.save_artifact(  # type: ignore[attr-defined]
+                artifact_version = await tool_context.save_artifact(  
                     artifact_filename, part
                 )
             except Exception:
@@ -251,7 +261,7 @@ async def md2card_generate(
                     )
                 )
             json_filename = "md2card_cards.json"
-            json_version = await tool_context.save_artifact(  # type: ignore[attr-defined]
+            json_version = await tool_context.save_artifact(  
                 json_filename, json_part
             )
             parsed["artifact_filename"] = json_filename

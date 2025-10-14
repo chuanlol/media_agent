@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import logging
 import subprocess
 import tempfile
 from typing import Any, Optional, List, Tuple
+from .artifacts import save_file_as_artifact
 
 try:
     # Optional import; only available when invoked as an ADK tool
@@ -12,6 +14,8 @@ except Exception:  # pragma: no cover
     ToolContext = object  # type: ignore
 
 from . import cosyvoice_tts as _cosy
+
+logger = logging.getLogger(__name__)
 
 
 def _safe_out_video_path(input_video: str, suffix: str = "_narration_zh.mp4") -> str:
@@ -31,16 +35,26 @@ def _safe_out_video_path(input_video: str, suffix: str = "_narration_zh.mp4") ->
         i += 1
 
 
-def _replace_video_audio(video_path: str, audio_path: str) -> str:
+def _replace_video_audio(video_path: str, audio_path: str, out_path: Optional[str] = None) -> str:
     """Replace the video's audio track with the given WAV, copying video.
 
-    Returns the output video path next to the input video.
+    - By default, writes the output MP4 next to the input video using a safe suffix.
+    - Returns the output video path.
     """
     if not os.path.exists(video_path):
         raise RuntimeError(f"video not found: {video_path}")
     if not os.path.exists(audio_path):
         raise RuntimeError(f"audio not found: {audio_path}")
-    out_path = _safe_out_video_path(video_path, suffix="_narration_zh.mp4")
+    if out_path is None:
+        out_path = _safe_out_video_path(video_path)
+    try:
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+    except Exception:
+        pass
+    try:
+        logger.info("Replacing video audio: src_video=%s audio=%s out=%s", video_path, audio_path, out_path)
+    except Exception:
+        pass
     cmd = [
         "ffmpeg", "-y",
         "-i", video_path,
@@ -53,6 +67,10 @@ def _replace_video_audio(video_path: str, audio_path: str) -> str:
         out_path,
     ]
     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    try:
+        logger.info("Narrated video written: %s", out_path)
+    except Exception:
+        pass
     return out_path
 
 
@@ -196,17 +214,51 @@ def _synthesize_from_srt_text(video_path: str, srt_text: str, *, voice: Optional
                     pending_gap_ms = max(0, next_gap_ms - int(round(borrow_after * 1000)))
 
         merged = _cosy._concat_wavs(parts)
-        # Normalize format and write to target location
-        vdir = os.path.dirname(video_path) or "."
-        out_path = os.path.join(vdir, "narration_zh.wav")
+        # Normalize format and write to a temporary location to avoid persisting locally
+        tmpdir = tempfile.mkdtemp(prefix="cosy_narr_")
+        out_path = os.path.join(tmpdir, "narration_zh.wav")
         if merged != out_path:
             cmd = [
                 "ffmpeg", "-y", "-i", merged, "-ar", "24000", "-ac", "1", out_path
             ]
             subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            # Cleanup intermediate merged file
+            try:
+                if merged and os.path.exists(merged):
+                    os.remove(merged)
+            except Exception:
+                pass
+
+        # Check durations before any adjustment: return error if audio > video
+        try:
+            vdur = _cosy._probe_duration_seconds(video_path)
+            adur = _cosy._probe_duration_seconds(out_path)
+        except Exception:
+            vdur, adur = 0.0, 0.0
+        if vdur > 0 and adur > vdur + 0.05:
+            try:
+                logger.warning(
+                    "Narration audio longer than video: audio=%.3fs video=%.3fs (path=%s)",
+                    float(adur), float(vdur), out_path,
+                )
+            except Exception:
+                pass
+            return {
+                "success": False,
+                "error": "AUDIO_LONGER_THAN_VIDEO",
+                "message": f"Narration audio {adur:.3f}s exceeds video {vdur:.3f}s. Adjust SRT timings.",
+                "audio_duration_sec": float(adur),
+                "video_duration_sec": float(vdur),
+                "video_path": video_path,
+            }
 
         # Optionally fit to video length to avoid trailing mismatch
         out_path = _cosy.fit_audio_to_video(out_path, video_path)
+        try:
+            dur = _cosy._probe_duration_seconds(out_path)
+            logger.info("Narration WAV synthesized: %s (duration=%.3fs, segments=%d)", out_path, float(dur), len(entries))
+        except Exception:
+            pass
 
         return {"audio_path": out_path, "video_path": video_path}
     finally:
@@ -236,26 +288,34 @@ async def synthesize_narration_from_srt_artifact(
     srt_text: Optional[str] = None
     if tool_context is not None:
         try:
-            part = await tool_context.load_artifact("subtitle_zh.srt")  # type: ignore[attr-defined]
+            part = await tool_context.load_artifact("subtitle_zh.srt")  
             if part and getattr(part, "inline_data", None) and getattr(part.inline_data, "data", None):
                 raw = part.inline_data.data
                 srt_text = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw)
         except Exception:
             srt_text = None
     if not srt_text:
-        raise RuntimeError("'subtitle_zh.srt' artifact not found. Run srt_optimizer first.")
+        raise RuntimeError("'subtitle_zh.srt' artifact not found. Run srt_generator first.")
 
     # 1) Synthesize the aligned narration WAV
     result = _synthesize_from_srt_text(video_path, srt_text, voice=voice)
+    if isinstance(result, dict) and result.get("success") is False:
+        # Propagate synthesis error (e.g., audio longer than video, atempo limit)
+        return result
     audio_path = result.get("audio_path") if isinstance(result, dict) else None
     if not audio_path or not os.path.exists(audio_path):
         return result
 
     # 2) Replace the video's audio track with the synthesized narration
     try:
-        output_video_path = _replace_video_audio(video_path, audio_path)
+        safe_out = _safe_out_video_path(video_path)
+        output_video_path = _replace_video_audio(video_path, audio_path, out_path=safe_out)
     except Exception as e:
         # If replacement fails, still return the audio for manual handling
+        try:
+            logger.exception("Failed to replace video audio: %s", str(e))
+        except Exception:
+            pass
         return {
             **result,
             "success": False,
@@ -265,48 +325,29 @@ async def synthesize_narration_from_srt_artifact(
 
     out: dict[str, Any] = {**result, "output_video_path": output_video_path}
 
-    # 3) Persist the final video to artifacts (ADK environment)
+    # 3) Persist the final video to artifacts (ADK environment) with unified name, then clean up
     if tool_context is not None:
         try:
-            import google.genai.types as genai_types  # type: ignore
-
-            with open(output_video_path, "rb") as f:
-                data = f.read()
-            part = genai_types.Part(
-                inline_data=genai_types.Blob(
-                    mime_type="video/mp4",
-                    data=data,
-                )
+            version = await save_file_as_artifact(
+                tool_context,
+                filename="video_zh.mp4",
+                src_path=output_video_path,
+                mime_type="video/mp4",
+                delete_after=False,
             )
-            artifact_filename = "video_narration_zh.mp4"
-            version = await tool_context.save_artifact(  # type: ignore[attr-defined]
-                filename=artifact_filename,
-                artifact=part,
-            )
-            out["artifact_filename"] = artifact_filename
+            out["artifact_filename"] = "video_zh.mp4"
             out["artifact_version"] = version
+            try:
+                logger.info(
+                    "Narrated video artifact saved: filename=%s version=%s path=%s",
+                    "video_zh.mp4",
+                    str(version),
+                    output_video_path,
+                )
+            except Exception:
+                pass
         except Exception:
             # Best-effort artifact persistence; keep primary output on disk
             pass
 
     return out
-
-
-def synthesize_narration_from_srt_file(
-    video_path: str,
-    srt_path: str,
-    *,
-    voice: Optional[str] = None,
-) -> dict[str, Any]:
-    """Synthesize narration WAV from a local SRT file (non-ADK usage).
-
-    Returns {"audio_path", "video_path"}. Writes `narration_zh.wav` next to
-    the video.
-    """
-    if not video_path or not os.path.exists(video_path):
-        raise RuntimeError("video_path is required and must exist")
-    if not srt_path or not os.path.exists(srt_path):
-        raise RuntimeError("srt_path is required and must exist")
-    with open(srt_path, "r", encoding="utf-8", errors="ignore") as f:
-        srt_text = f.read()
-    return _synthesize_from_srt_text(video_path, srt_text, voice=voice)

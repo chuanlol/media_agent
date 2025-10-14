@@ -1,153 +1,197 @@
-"""Gemini helper for understanding videos and generating Chinese SRT narration.
+"""Gemini video description helper.
 
-This tool takes a local video file and optional context text (e.g., the
-original tweet text) and asks Gemini to produce a concise Chinese SRT
-that narrates key visual events. The SRT is saved to disk.
+Produces a concise Chinese description of the video's visual content for
+downstream SRT generation. Prompts and comments are in English.
 """
 
 from __future__ import annotations
 
 import logging
-import mimetypes
 import os
 from typing import Any, Optional
+import mimetypes
+import tempfile
+import subprocess
 
-from google import genai
 from google.genai import types as genai_types
 
-from ..config import config
+from google import genai
 
 logger = logging.getLogger(__name__)
 
 
-def _guess_mime(path: str) -> str:
-    mime, _ = mimetypes.guess_type(path)
-    return mime or "video/mp4"
-
-
-def gemini_narrate_video_to_zh_srt(
+def gemini_describe_video_content(
     video_path: str,
     *,
     context_text: Optional[str] = None,
-    model: Optional[str] = None,
-    inline_threshold_mb: int = 20,
-    fps: Optional[int] = None,
-    output_path: Optional[str] = None,
-    persist: bool = True,
 ) -> dict[str, Any]:
-    """Generate a Chinese narration SRT describing the video content.
+    """Generate a Chinese narration SRT that describes the visual content.
 
-    Saves the SRT to `output_path` (default: `<video_dir>/subtitle_zh.srt`).
-
-    Args:
-      video_path: Local path to the video file.
-      context_text: Optional tweet text or background context.
-      model: Optional Gemini model; defaults to `config.worker_model`.
-      inline_threshold_mb: If file size <= this threshold, send inline; else upload.
-      fps: Optional sampling fps hint via VideoMetadata.
-      output_path: Optional custom output path for the SRT.
-
-    Returns:
-      {"srt_text": str, "srt_path": str, "used_model": str, "input_video": str}
+    Returns: {"description_text": str, "used_model": str, "input_video": str}
+      - description_text now contains Standard SRT text in Simplified Chinese.
     """
-
     if not os.path.exists(video_path):
         raise FileNotFoundError(video_path)
 
-    used_model = model or getattr(config, "worker_model", "gemini-2.5-flash")
+    # Use a fixed Pro model for higher quality understanding.
+    used_model = "gemini-2.5-pro"
     client = genai.Client()
 
-    # Resolve output (used only when persist=True)
-    out_path = output_path or os.path.join(os.path.dirname(video_path) or ".", "subtitle_zh.srt")
-    if persist:
+    # Build contents without relying on the Files API (works across providers).
+    # Prefer inline bytes for small files (< ~18MB). For larger files, sample frames.
+    max_inline_bytes = 18 * 1024 * 1024  # headroom under the 20MB guidance
+    file_size = os.path.getsize(video_path)
+
+    parts: list[genai_types.Part] = []
+    mime, _ = mimetypes.guess_type(video_path)
+    if not mime:
+        mime = "video/mp4"
+
+    if file_size <= max_inline_bytes:
+        # Inline the video directly
         try:
-            if os.path.exists(out_path) and os.path.getsize(out_path) > 0:
-                with open(out_path, "r", encoding="utf-8", errors="ignore") as f:
-                    cached = f.read().strip()
-                if cached:
-                    return {
-                        "srt_text": cached,
-                        "srt_path": out_path,
-                        "used_model": used_model,
-                        "input_video": video_path,
-                        "cached": True,
-                    }
-        except Exception:
-            # best-effort; proceed to regenerate on cache read errors
-            pass
+            with open(video_path, "rb") as f:
+                data = f.read()
+            parts.append(genai_types.Part.from_bytes(data=data, mime_type=mime))
+        except Exception as exc:
+            raise RuntimeError(f"Failed to read video bytes: {exc}")
+    else:
+        # Sample representative frames using ffmpeg to avoid large uploads
+        frames = _sample_video_frames(video_path, max_frames=12)
+        if not frames:
+            raise RuntimeError("Failed to sample frames from large video for Gemini input")
+        for b in frames:
+            parts.append(genai_types.Part.from_bytes(data=b, mime_type="image/jpeg"))
 
-    # Build contents: prefer inline for small files; otherwise upload and reference.
-    mime = _guess_mime(video_path)
-    parts: list[Any] = []
-    try:
-        size_bytes = os.path.getsize(video_path)
-    except OSError:
-        size_bytes = 0
-
-    threshold = max(1, int(inline_threshold_mb)) * 1024 * 1024
-    try:
-        if size_bytes and size_bytes <= threshold:
-            with open(video_path, "rb") as vf:
-                data = vf.read()
-            kwargs = {"data": data, "mime_type": mime}
-            # Optional fps hint
-            if fps is not None:
-                kwargs["video_metadata"] = genai_types.VideoMetadata(fps=int(fps))
-            parts.append(genai_types.Part(inline_data=genai_types.Blob(**kwargs)))
-        else:
-            uploaded = client.files.upload(file=video_path)
-            parts.append(uploaded)
-    except Exception as exc:
-        raise RuntimeError(f"Failed to prepare video for Gemini: {exc}")
-
-    # Compose prompt in English; require output as Chinese SRT narration.
+    # Compose prompt in English; require output as Chinese SRT (plain text).
     ctx = (context_text or "").strip()
     prompt = (
-        "You will watch a video. Produce a concise narration subtitle file in SRT format.\n"
-        "Voice & perspective:\n"
-        "- Use the voice of an independent AI tech blogger: introduce, comment, or offer brief opinions.\n"
-        "- DO NOT speak as the creator/owner of the video or any featured product.\n"
-        "- DO NOT USE words like maybe, seems, 似乎，像是. Always be affirmative.\n"
-        "Content guidelines:\n"
-        "- Keep it factual and measured; avoid marketing language and calls to action.\n"
-        "Style & format:\n"
-        "- Write subtitles in Simplified Chinese, natural native spoken style, 1–2 short sentences per caption.\n"
-        "- voice speed around 4 Chinese characters per second\n"
-        "- Output standard SRT text only — no extra comments or Markdown.\n"
+        "You will be given a video.\n"
+        "Produce a well-formed narration SRT in Simplified Chinese that describes the visual content only.\n\n"
+        "Requirements:\n"
+        "- Output format: Standard SRT only (no Markdown, no code fences, no extra commentary).\n"
+        "- Timestamps: HH:MM:SS,mmm -> HH:MM:SS,mmm; start near 00:00:00,000; ensure strictly increasing and non-overlapping.\n"
+        "- Duration: typically 2–5 seconds per cue; adjust naturally to the scene pace.\n"
+        "- Language & tone: Simplified Chinese, objective, concise, affirmative.\n"
+        "- Do not transcribe audio speech; focus on visuals.\n"
     )
     if ctx:
-        prompt += f"\nOptional context for reference: {ctx}\n"
+        prompt += (
+            "\nOptional context:\n"
+            f"{ctx}\n"
+        )
 
-    contents: list[Any] = []
-    contents.extend(parts)
-    contents.append(prompt)
+    contents: list[Any] = [*parts, prompt]
 
     try:
         resp = client.models.generate_content(model=used_model, contents=contents)
         text = getattr(resp, "text", None) or ""
     except Exception as exc:
-        raise RuntimeError(f"Gemini video narration request failed: {exc}")
+        raise RuntimeError(f"Gemini video description request failed: {exc}")
 
-    srt_text = (text or "").strip()
-    if not srt_text:
-        raise RuntimeError("Gemini returned empty narration text")
+    description_text = (text or "").strip()
+    if not description_text:
+        raise RuntimeError("Gemini returned empty description text")
 
-    # Persist SRT for downstream use when requested
-    if persist:
+    try:
+        logger.info("Generated video content description (model=%s)", used_model)
+    except Exception:
+        pass
+    return {"description_text": description_text, "used_model": used_model, "input_video": video_path}
+
+
+def _sample_video_frames(video_path: str, *, max_frames: int = 12) -> list[bytes]:
+    """Extract up to `max_frames` JPEG frames uniformly across the video.
+
+    Uses ffmpeg if available; falls back to the first frame only via ffmpeg if
+    uniform sampling fails. Returns a list of JPEG byte arrays.
+    """
+    if max_frames <= 0:
+        max_frames = 1
+
+    # Prefer uniform sampling across duration using fps filter if possible.
+    # We do this in a temp directory and read back the bytes.
+    tmpdir = tempfile.mkdtemp(prefix="gemini_frames_")
+    pattern = os.path.join(tmpdir, "frame_%03d.jpg")
+
+    def _run_ffmpeg(cmd: list[str]) -> bool:
         try:
-            with open(out_path, "w", encoding="utf-8") as f:
-                f.write(srt_text)
-        except Exception as exc:
-            raise RuntimeError(f"Failed to write SRT to {out_path}: {exc}")
+            subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+            return True
+        except Exception:
+            return False
 
+    # Try to get duration to compute fps ≈ max_frames / duration
+    duration = _probe_duration_seconds(video_path)
+    if duration > 0:
+        fps = max(0.5, min(2.0, max_frames / max(duration, 1.0)))
+        cmd = [
+            "ffmpeg", "-y", "-i", video_path,
+            "-vf", f"fps={fps:.3f}",
+            "-frames:v", str(max_frames),
+            pattern,
+        ]
+        ok = _run_ffmpeg(cmd)
+    else:
+        # No duration info: sample first N frames at 1 fps
+        cmd = [
+            "ffmpeg", "-y", "-i", video_path,
+            "-vf", "fps=1",
+            "-frames:v", str(max_frames),
+            pattern,
+        ]
+        ok = _run_ffmpeg(cmd)
+
+    if not ok:
+        # Fallback: try extracting just the first frame
+        single = os.path.join(tmpdir, "frame_001.jpg")
+        cmd = ["ffmpeg", "-y", "-i", video_path, "-frames:v", "1", single]
+        if not _run_ffmpeg(cmd):
+            return []
+
+    # Collect frames (sorted) and read bytes
+    frames: list[bytes] = []
+    try:
+        files = sorted([f for f in os.listdir(tmpdir) if f.lower().endswith(".jpg")])
+        for name in files[:max_frames]:
+            p = os.path.join(tmpdir, name)
+            try:
+                with open(p, "rb") as fp:
+                    frames.append(fp.read())
+            except Exception:
+                continue
+    finally:
+        # Best-effort cleanup
         try:
-            logger.info("生成中文解说字幕：%s（模型：%s）", out_path, used_model)
+            for f in os.listdir(tmpdir):
+                try:
+                    os.remove(os.path.join(tmpdir, f))
+                except Exception:
+                    pass
+            os.rmdir(tmpdir)
         except Exception:
             pass
 
-    return {
-        "srt_text": srt_text,
-        "srt_path": out_path if persist else None,
-        "used_model": used_model,
-        "input_video": video_path,
-    }
+    return frames
+
+
+def _probe_duration_seconds(path: str) -> float:
+    """Return media duration in seconds using ffprobe, or 0.0 on failure."""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error", "-print_format", "json", "-show_format", "-show_streams", path
+        ]
+        out = subprocess.check_output(cmd, stderr=subprocess.DEVNULL)
+        import json as _json
+        info = _json.loads(out.decode("utf-8", errors="ignore"))
+        dur = info.get("format", {}).get("duration")
+        if dur:
+            return float(dur)
+        mx = 0.0
+        for st in info.get("streams", []) or []:
+            d = st.get("duration")
+            if d:
+                mx = max(mx, float(d))
+        return mx
+    except Exception:
+        return 0.0

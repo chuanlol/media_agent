@@ -12,14 +12,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from .platform_selector import platform_selector
 from .post_scanner import post_scanner
 from .post_planner import post_planner
 from .post_creator import post_creator
 from .post_assembler import post_assembler
+from .post_publisher import post_publisher
 
 __all__ = [
+    "platform_selector",
     "post_scanner",
     "post_planner",
     "post_creator",
     "post_assembler",
+    "post_publisher",
 ]

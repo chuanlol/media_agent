@@ -11,7 +11,7 @@ from .twitter_api import (
 from .twitter_media import twitter_collect_media_urls, download_twitter_media
 from .md2card_api import md2card_generate
 from .gemini_image import gemini_describe_images
-from .gemini_video import gemini_narrate_video_to_zh_srt
+from .gemini_video import gemini_describe_video_content
 from .openai_whisper import (
     openai_transcribe_file,
     openai_transcribe_verbose_file,
@@ -19,7 +19,11 @@ from .openai_whisper import (
     transcribe_verbose_to_zh_srt_and_burn,
 )
 from .rednote_subtitle import rednote_burn_subtitles
-from .srt_synthesis import synthesize_narration_from_srt_artifact, synthesize_narration_from_srt_file
+from .srt_synthesis import synthesize_narration_from_srt_artifact
+from .xhs_publisher import xhs_publish_note
+from .firecrawl_search import firecrawl_news_search, firecrawl_lookup_by_url
+from .xiaohongshu_api import xhs_recent_notes_24h_for_account
+from .platform_tools import set_target_platform, set_platform_and_prepare_scanner
 
 __all__ = [
     # twitter
@@ -32,7 +36,7 @@ __all__ = [
     "md2card_generate",
     # gemini
     "gemini_describe_images",
-    "gemini_narrate_video_to_zh_srt",
+    "gemini_describe_video_content",
     # openai whisper
     "openai_transcribe_file",
     "openai_transcribe_verbose_file",
@@ -42,6 +46,14 @@ __all__ = [
     "rednote_burn_subtitles",
     # srt-based synthesis from artifact
     "synthesize_narration_from_srt_artifact",
-    # srt-based synthesis from local file
-    "synthesize_narration_from_srt_file",
+    # xhs publisher
+    "xhs_publish_note",
+    # xhs search
+    "xhs_recent_notes_24h_for_account",
+    # firecrawl search
+    "firecrawl_news_search",
+    "firecrawl_lookup_by_url",
+    # platform helpers
+    "set_target_platform",
+    "set_platform_and_prepare_scanner",
 ]

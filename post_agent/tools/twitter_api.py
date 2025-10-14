@@ -12,6 +12,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, Optional
+import datetime as _dt
 
 from .twitter_utils import _extract_author, _extract_media, _extract_urls, _extract_videos
 from .twitter_media import download_twitter_media, twitter_collect_media_urls
@@ -20,7 +21,7 @@ from .openai_whisper import (
     openai_transcribe_verbose_file,
     extract_audio_from_video,
 )
-from .gemini_video import gemini_narrate_video_to_zh_srt
+from .gemini_video import gemini_describe_video_content
 from google.genai import types as genai_types
 
 try:
@@ -42,12 +43,19 @@ logger = logging.getLogger(__name__)
 def twitter_search(
     keyword: str,
     cursor: Optional[str] = None,
+    within_24h: bool = False,
+    min_likes: Optional[int] = None,
 ) -> dict[str, Any]:
-    """Return high-signal tweets for the supplied keyword.
+    """Return high-signal tweets for the supplied keyword(English).
 
-    Only English or Chinese tweets with an aggregated favorite count above 1000 are returned.
-    The aggregator adds the primary tweet's favorites to the first-level quoted tweet's favorites
-    when present. Tool output is trimmed to keep the agent prompt focused on content that is likely to matter.
+    Only English or Chinese tweets are returned. If `min_likes` is provided,
+    we filter by aggregated favorites strictly greater than that threshold
+    (main tweet + first-level quoted tweet when present). If `min_likes` is
+    omitted, no likes-based filtering is applied. Use `within_24h=True` for
+    a recent-only slice.
+    The aggregator adds the primary tweet's favorites to the first-level quoted
+    tweet's favorites when present. Tool output is trimmed to keep the agent
+    prompt focused on content that is likely to matter.
     """
 
     api_key = os.environ.get("TWITTER_SEARCH_API_KEY")
@@ -84,7 +92,27 @@ def twitter_search(
 
     data = payload.get("data", {})
     raw_timeline = data.get("timeline", [])
-    filtered_timeline = _filter_tweets(raw_timeline)
+    filtered_timeline = _filter_tweets(raw_timeline, min_likes=min_likes)
+
+    if within_24h:
+        cutoff = _dt.datetime.now(_dt.timezone.utc) - _dt.timedelta(hours=24)
+
+        def _parse_created_at(s: Any) -> Optional[_dt.datetime]:
+            if not isinstance(s, str) or not s.strip():
+                return None
+            # Typical Twitter format: 'Tue Sep 16 07:02:28 +0000 2025'
+            for fmt in ("%a %b %d %H:%M:%S %z %Y",):
+                try:
+                    return _dt.datetime.strptime(s, fmt)
+                except Exception:
+                    continue
+            return None
+
+        filtered_timeline = [
+            entry
+            for entry in filtered_timeline
+            if (parsed := _parse_created_at(entry.get("created_at"))) is not None and parsed >= cutoff
+        ]
 
     # Build a minimal raw map keyed by tweet_id for exact lookups later (e.g., Rednote).
     def _minify_raw(entry: dict[str, Any]) -> dict[str, Any]:
@@ -126,8 +154,6 @@ def twitter_search(
 
     result: dict[str, Any] = {
         "twitter_timeline": filtered_timeline,
-        # Provide raw map for deterministic retrieval without refetching
-        "twitter_timeline_raw_by_id": raw_by_id,
     }
     if data.get("next_cursor"):
         result["twitter_next_cursor"] = data["next_cursor"]
@@ -345,10 +371,12 @@ async def twitter_fetch_context(tweet_id: str, tool_context: Optional["ToolConte
     screen_name = ((entry.get("user_info") or {}).get("screen_name") or "").strip()
     tweet_url = f"https://x.com/{screen_name}/status/{tid}" if (screen_name and tid) else ""
 
+    # Core identifiers for downstream agents, plus the tweet text itself so it
+    # is available in planning_context for drafting.
     result: dict[str, Any] = {
         "twitter_tweet_id": tid,
-        "twitter_tweet_raw": entry,
         "twitter_tweet_url": tweet_url,
+        "twitter_tweet_text": (curated.get("text") or ""),
     }
 
     base_for_media, media_meta = _choose_media_entry(entry)
@@ -372,15 +400,23 @@ async def twitter_fetch_context(tweet_id: str, tool_context: Optional["ToolConte
             if image_urls:
                 img_desc = gemini_describe_images(image_urls)
                 result["twitter_image_descriptions"] = img_desc.get("image_descriptions_text", "")
+                try:
+                    desc_len = len((result.get("twitter_image_descriptions") or ""))
+                    logger.info("Image descriptions generated (chars=%d)", desc_len)
+                except Exception:
+                    pass
     except Exception:
         pass
 
     # Transcribe video if available; cache verbose JSON next to media file
     transcript_metrics: dict[str, float] = {}
+    whisper_attempted = False
+    whisper_accepted = False
     try:
         media = result.get("twitter_local_media") or {}
         first_real_video = _first_real_video_path(media)
         if first_real_video:
+            whisper_attempted = True
             vbase, _ = os.path.splitext(first_real_video)
             vj_out = f"{vbase}.verbose.json"
 
@@ -410,53 +446,94 @@ async def twitter_fetch_context(tweet_id: str, tool_context: Optional["ToolConte
             )
             if plain.strip() and not reject:
                 result["twitter_video_transcript_text"] = plain
-            # do not expose metrics or rejection reason in result; keep minimal
+                whisper_accepted = True
+                try:
+                    logger.info(
+                        "Whisper transcript accepted (chars=%d, nsp_mean=%.3f, ge05_ratio=%.3f)",
+                        len(plain),
+                        float(metrics.get("no_speech_prob_mean", 0.0)),
+                        float(metrics.get("no_speech_prob_ge05_ratio", 0.0)),
+                    )
+                except Exception:
+                    pass
+            else:
+                # Expose failure/rejection so downstream can react explicitly
+                try:
+                    if not plain.strip():
+                        result["twitter_transcript_error"] = "EMPTY_TRANSCRIPT"
+                    elif reject:
+                        result["twitter_transcript_error"] = "REJECTED_BY_THRESHOLDS"
+                except Exception:
+                    pass
+            # do not expose metrics inline; keep minimal besides error signal
+        else:
+            # No suitable local video (likely only m3u8/application/* variants); surface a reason
+            try:
+                logger.info(
+                    "Skipping Whisper transcription: no suitable local video file found"
+                )
+            except Exception:
+                pass
+            # Expose explicit reason so we don't silently fall back
+            result["twitter_transcript_error"] = "NO_LOCAL_VIDEO"
     except Exception as e:
-        # keep silent in result; logging could be added if needed
-        _ = e
+        # Log and pass a minimal error back for LLMs to react
+        try:
+            logger.warning("Whisper transcription failed: %s", str(e), exc_info=True)
+        except Exception:
+            pass
+        # Expose Whisper failure so the caller can decide next steps
+        result["twitter_transcript_error"] = f"WHISPER_FAILED: {e.__class__.__name__}"
 
-    # For sparse/no-speech videos, generate Chinese narration via Gemini
+    # For sparse/no-speech videos, generate a Chinese video content description via Gemini
     try:
         media = result.get("twitter_local_media") or {}
         vpath = _first_real_video_path(media)
-        if vpath:
+        # Only trigger Gemini fallback when Whisper succeeded but transcript is sparse.
+        if vpath and whisper_accepted:
             tr_text = (result.get("twitter_video_transcript_text") or "").strip()
             if _is_sparse_transcript(tr_text, transcript_metrics):
                 ctx_text = (curated.get("text") or "") if isinstance(curated, dict) else ""
-                zh = gemini_narrate_video_to_zh_srt(
-                    vpath, context_text=ctx_text, persist=False
-                )
-                srt_text = (zh.get("srt_text") or "").strip() if isinstance(zh, dict) else ""
-                if srt_text:
-                    # Save SRT as an artifact when running under ADK tools
+                desc = gemini_describe_video_content(vpath, context_text=ctx_text)
+                description_text = (desc.get("description_text") or "").strip() if isinstance(desc, dict) else ""
+                if description_text:
+                    # Save description as an artifact when running under ADK tools
                     if tool_context is not None:
                         try:
                             part = genai_types.Part(
                                 inline_data=genai_types.Blob(
-                                    mime_type="application/x-subrip; charset=utf-8",
-                                    data=srt_text.encode("utf-8"),
+                                    mime_type="text/plain; charset=utf-8",
+                                    data=description_text.encode("utf-8"),
                                 )
                             )
-                            await tool_context.save_artifact("subtitle_zh.srt", part)  # type: ignore[attr-defined]
-                            # Mark in the result that a narration SRT artifact now exists
-                            result["has_narration_srt_artifact"] = True
+                            await tool_context.save_artifact("video_content_description", part)
+                            
+                            result["video_content_description"] = description_text
+                            result["has_video_content_description_artifact"] = True
                         except Exception:
                             pass
-                    # Also populate a plain transcript from SRT for downstream text-only use
+                    # Provide fields for downstream SRT generation and drafting
+                    result["video_content_description"] = description_text
+                    # Keep transcript-only workflows unchanged for speechy videos; for sparse/no-speech,
+                    # do not forcefully override transcript pipelines beyond providing description fields.
+                    # If downstream expects a transcript-like text, they can read `video_content_description`.
                     try:
-                        text_lines = []
-                        for line in srt_text.splitlines():
-                            ln = line.strip()
-                            if not ln or ln.isdigit() or "-->" in ln:
-                                continue
-                            text_lines.append(ln)
-                        narration_plain = "\n".join(text_lines).strip()
-                        if narration_plain:
-                            result["twitter_video_transcript_text"] = narration_plain
+                        logger.info(
+                            "Generated video content description (chars=%d, artifact=%s)",
+                            len(description_text),
+                            "yes" if result.get("has_video_content_description_artifact") else "no",
+                        )
                     except Exception:
                         pass
-    except Exception:
-        pass
+    except Exception as e:
+        # Log and surface the fallback failure as well
+        try:
+            logger.warning("Gemini video description failed: %s", str(e), exc_info=True)
+        except Exception:
+            pass
+        result["video_description_error"] = (
+            f"Gemini video description failed: {e.__class__.__name__}: {e}"
+        )
 
     # Summary log
     try:
@@ -476,7 +553,10 @@ async def twitter_fetch_context(tweet_id: str, tool_context: Optional["ToolConte
     return result
 
 
-def _filter_tweets(timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _filter_tweets(
+    timeline: list[dict[str, Any]],
+    min_likes: Optional[int] = None,
+) -> list[dict[str, Any]]:
     """Filter timeline entries for relevance and strip noisy fields."""
 
     filtered: list[dict[str, Any]] = []
@@ -493,8 +573,14 @@ def _filter_tweets(timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
             quoted_favorites = quoted.get("favorites") or 0
 
         aggregated_favorites = primary_favorites + quoted_favorites
-        if aggregated_favorites <= 1000:
-            continue
+        # Apply likes threshold only when explicitly provided
+        if min_likes is not None:
+            try:
+                threshold = int(min_likes)
+            except Exception:
+                threshold = 0
+            if aggregated_favorites <= threshold:
+                continue
 
         tweet_id = entry.get("tweet_id")
         if not tweet_id:
@@ -507,7 +593,7 @@ def _filter_tweets(timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
         curated: dict[str, Any] = {
             "tweet_id": slug,
-            "text": entry.get("text", "").strip(),
+            "text": (entry.get("text") or "").strip(),
             "favorites": aggregated_favorites,
             "lang": entry.get("lang", "en"),
         }
@@ -539,7 +625,7 @@ def _filter_tweets(timeline: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if isinstance(quoted, dict):
             curated["quoted"] = {
                 "tweet_id": str(quoted.get("tweet_id", "")),
-                "text": quoted.get("text", "").strip(),
+                "text": (quoted.get("text") or "").strip(),
                 "favorites": quoted_favorites,
             }
 

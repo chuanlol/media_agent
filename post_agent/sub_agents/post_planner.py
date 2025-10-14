@@ -28,7 +28,7 @@ from ..agent_utils import (
 post_planner = Agent(
     model=config.worker_model,
     name="post_planner",
-    description="Enriches a selected tweet with minimal, high‑value context and stores the tool result in state.",
+    description="Enriches a selected tweet with minimal, high-value context and stores the tool result in state.",
     instruction="""
     Given a tweet URL or numeric ID, call `twitter_fetch_context(id_or_url)` exactly once to fetch minimal context (local media, image descriptions, video transcript when available).
     """,

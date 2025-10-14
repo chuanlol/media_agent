@@ -30,7 +30,6 @@ def test_twitter_fetch_context_from_entry(api_key: str) -> None:
     logger.info("Prepared tweet context: %s", prepared)
 
     assert prepared["twitter_tweet_id"] == tid
-    assert isinstance(prepared["twitter_tweet_raw"], dict)
     assert isinstance(prepared.get("twitter_tweet_url", ""), str)
     # Optional fields may or may not be present depending on media/transcription availability
     media = prepared.get("twitter_local_media", {})

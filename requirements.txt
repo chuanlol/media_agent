@@ -1,4 +1,4 @@
-google-adk==0.5.0
+google-adk[a2a]==1.15.1
 pytest==8.4.1
 pytest-asyncio==1.1.0
 deprecated
@@ -7,3 +7,6 @@ tabulate
 tqdm
 scikit-learn
 dashscope
+firecrawl-py
+uvicorn>=0.24.0
+python-dotenv>=1.0.1

@@ -36,7 +36,7 @@ def _cosyvoice_synthesize(text: str, *, voice: str, model: str, api_key: str, sp
         raise RuntimeError("dashscope SDK is required. Install with: pip install dashscope") from e
 
     try:
-        dashscope.api_key = api_key  # type: ignore[attr-defined]
+        dashscope.api_key = api_key  
     except Exception:
         pass
     try:

@@ -18,7 +18,8 @@ def _api_key_fixture() -> str:
 
 
 def test_twitter_search_live_api(api_key: str) -> None:
-    result = tools.twitter_search("AI")
+    # Explicitly require high-signal results for the test
+    result = tools.twitter_search("AI", min_likes=1000)
     logger.info("twitter_search raw result: %s", result)
 
     timeline = result["twitter_timeline"]

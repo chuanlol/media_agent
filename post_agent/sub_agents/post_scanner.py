@@ -3,7 +3,7 @@ from google.adk.tools import FunctionTool
 from google.adk.tools.agent_tool import AgentTool
 
 from ..config import config
-from ..tools import twitter_search
+from ..tools import twitter_search, firecrawl_news_search
 from .web_searcher import web_searcher
 
 
@@ -13,23 +13,29 @@ from .web_searcher import web_searcher
 post_scanner = Agent(
     model=config.critic_model,
     name="post_scanner",
-    description="Scans and presents candidate information sources for a topic.",
+    description="Scans and presents candidate information sources for a topic; adapts by target platform.",
     instruction="""
-    Scan for high‑signal sources and present options.
+    Scan for high-signal sources and present a concise, unified list.
+
+    Target platform: {target_platform?}
+    Scanner instruction: {scanner_instruction?}
+
+    Exclude Twitter/X posts that ask for replies or DMs, or that place core content in replies.
 
     Tools:
     - If user provides a Twitter/X URL or numeric tweet ID → call `twitter_search(value)`.
-    - Otherwise → first call `web_searcher(request)` with a concise query; optionally call `twitter_search(query)` to complement findings.
-
+    - If the user asks for fresh news, call `firecrawl_news_search(query)` with a topic to find news.
+      Then select news based on instruction and extract key phrases for each ones(avoid full sentences), and call
+      `twitter_search(key_phrase, within_24h=True, min_likes=1000)` to retrieve only high‑signal tweets from the last 24 hours.
     Output:
-    - Concise numbered list of 5–10 candidates.
-    - For Twitter items: author, date (YYYY‑MM‑DD), full tweet text, metrics, link https://x.com/<screen_name>/status/<tweet_id>.
-    - If more than one candidate: ask the user to select 1–N items by number to move to planning; otherwise proceed to planning automatically.
-    - Do not dump raw JSON.
+    - Numbered list of 5–10 most relevant and updated twitter candidates.
+    - For each candidates: include source url, title(if exists), content(original text, no translation), date.
+    - Ask the user to pick 1–N items by number to proceed to planning; Delegate to planner if only one item.
     """,
     tools=[
-        AgentTool(agent=web_searcher),
         FunctionTool(twitter_search),
+        FunctionTool(firecrawl_news_search),
+        AgentTool(agent=web_searcher),
     ],
     output_key="scanner_results",
 )
